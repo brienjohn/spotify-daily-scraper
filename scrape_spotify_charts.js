@@ -105,14 +105,18 @@ async function extractSongs(page, url, ctx) {
     await debugCapture(page, `${ctx.date}_${ctx.cc}_songs`);
     return [];
   }
-  return page.$$eval("table tbody tr", (rows, ctx) =>
+  const songs = await page.$$eval("table tbody tr", (rows, ctx) =>
     rows.map((r) => {
       const cells = r.querySelectorAll("td");
       if (cells.length < 3) return null;
       const rankSpans = cells[1]?.querySelectorAll("span") || [];
-      const titleEl = cells[2]?.querySelector('span[class*="StyledTruncatedTitle"]');
-      const artistEls = cells[2]?.querySelectorAll('a[class*="StyledHyperlink"]') || [];
-      const trackLink = cells[2]?.querySelector('a[href*="/track/"]');
+      // 2026-11 起 Spotify 改版，元素的 class 名稱變成每次改版都會換的亂碼（例如 sc-9c262b39-22），
+      // 原本用 class 名稱（StyledTruncatedTitle、StyledHyperlink）找歌名和藝人的寫法因此全部抓空。
+      // 改成看「連到歌曲頁／藝人頁的連結」：儲存格裡有兩個 /track/ 連結，一個是封面上的播放鈕（沒有文字），
+      // 一個才是歌名；藝人連結每位藝人一個，都有文字。
+      const trackLinks = Array.from(cells[2]?.querySelectorAll('a[href*="/track/"]') || []);
+      const trackLink = trackLinks.find((a) => a.textContent.trim() !== "") || trackLinks[0];
+      const artistEls = Array.from(cells[2]?.querySelectorAll('a[href*="/artist/"]') || []).filter((a) => a.textContent.trim() !== "");
       const img = cells[2]?.querySelector("img");
       return {
         captured_date: ctx.date,
@@ -120,7 +124,7 @@ async function extractSongs(page, url, ctx) {
         market_name: ctx.marketName,
         rank: rankSpans[0]?.textContent.trim() || "",
         rank_change: rankSpans[1]?.textContent.trim() || "",
-        track_name: titleEl ? titleEl.textContent.trim() : "",
+        track_name: trackLink ? trackLink.textContent.trim() : "",
         artist_names: Array.from(artistEls).map((a) => a.textContent.trim()).join("; "),
         artist_spotify_ids: Array.from(artistEls)
           .map((a) => (a.getAttribute("href") || "").match(/\/artist\/([A-Za-z0-9]+)/)?.[1] || "")
@@ -130,6 +134,19 @@ async function extractSongs(page, url, ctx) {
       };
     }).filter(Boolean), ctx
   );
+  await assertNamesPresent(page, songs, "track_name", `${ctx.date}_${ctx.cc}_songs`);
+  return songs;
+}
+
+// 頁面有榜單、名稱卻整批是空的，代表 Spotify 又改版、程式找不到名稱了。
+// 以前這種情況照樣寫出 CSV、排程顯示成功，空資料連續三週沒人發現；
+// 現在直接報錯：這一天的 CSV 不寫、整個執行變紅（GitHub 會寄失敗通知），下次排程會自動重抓。
+class MissingNamesError extends Error {}
+async function assertNamesPresent(page, rows, field, label) {
+  if (rows.length && rows.every((r) => !r[field])) {
+    await debugCapture(page, label);
+    throw new MissingNamesError(`${label} 有 ${rows.length} 列，但 ${field} 全部是空的，網頁結構可能又改了`);
+  }
 }
 
 async function extractArtists(page, url, ctx) {
@@ -139,7 +156,7 @@ async function extractArtists(page, url, ctx) {
     await debugCapture(page, `${ctx.date}_${ctx.cc}_artists`);
     return [];
   }
-  return page.$$eval("table tbody tr", (rows, ctx) =>
+  const artists = await page.$$eval("table tbody tr", (rows, ctx) =>
     rows.map((r) => {
       const cells = r.querySelectorAll("td");
       if (cells.length < 3) return null;
@@ -161,6 +178,8 @@ async function extractArtists(page, url, ctx) {
         };
     }).filter(Boolean), ctx
   );
+  await assertNamesPresent(page, artists, "artist_name", `${ctx.date}_${ctx.cc}_artists`);
+  return artists;
 }
 
 async function humanPause() {
@@ -204,13 +223,24 @@ async function main() {
     console.log(`Daily Songs 需要補的日期：${missingDaily.join(", ")}`);
     for (const date of missingDaily) {
       const allSongs = [];
+      let namesMissing = false;
       for (const [cc, marketName] of shuffle(Object.entries(MARKETS))) {
         try {
           allSongs.push(...(await extractSongs(page, `https://charts.spotify.com/charts/view/regional-${cc}-daily/${date}`, { date, cc, marketName })));
         } catch (e) {
+          if (e instanceof MissingNamesError) {
+            namesMissing = true;
+            console.error(`[error] ${e.message}`);
+            break;
+          }
           console.warn(`[warn] ${date} ${cc} songs 抓取失敗：${e.message}`);
         }
         await page.waitForTimeout(await humanPause());
+      }
+      if (namesMissing) {
+        console.error(`[${date}] Songs 名稱抓不到，這一天不寫 CSV`);
+        process.exitCode = 1;
+        continue;
       }
       writeCsvWithBom(`data/spotify_daily_songs_${date}.csv`, allSongs);
       console.log(`[${date}] Songs 寫入 ${allSongs.length} 筆`);
@@ -240,13 +270,24 @@ async function main() {
     console.log(`Weekly Artists 需要補的日期：${missingWeekly.join(", ")}`);
     for (const date of missingWeekly) {
       const allArtists = [];
+      let namesMissing = false;
       for (const [cc, marketName] of shuffle(Object.entries(MARKETS))) {
         try {
           allArtists.push(...(await extractArtists(page, `https://charts.spotify.com/charts/view/artist-${cc}-weekly/${date}`, { date, cc, marketName })));
         } catch (e) {
+          if (e instanceof MissingNamesError) {
+            namesMissing = true;
+            console.error(`[error] ${e.message}`);
+            break;
+          }
           console.warn(`[warn] ${date} ${cc} artists 抓取失敗：${e.message}`);
         }
         await page.waitForTimeout(await humanPause());
+      }
+      if (namesMissing) {
+        console.error(`[${date}] Artists 名稱抓不到，這一天不寫 CSV`);
+        process.exitCode = 1;
+        continue;
       }
       writeCsvWithBom(`data/spotify_weekly_artists_${date}.csv`, allArtists);
       console.log(`[${date}] Artists 寫入 ${allArtists.length} 筆`);
